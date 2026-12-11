@@ -1,0 +1,394 @@
+import { Button, ComboBox, LineEdit, ScrollView, TextEdit } from "std-widgets.slint";
+
+export struct StudioItem { id: string, title: string, detail: string }
+export struct StudioAssetItem { id: string, title: string, kind: string }
+export struct StudioTakeItem {
+    id: string, title: string, detail: string, asset-id: string, resumable: bool
+}
+
+export global StudioState {
+    callback enter();
+    callback new-scene();
+    callback refresh-board();
+    callback select-scene(string);
+    callback save-scene();
+    callback plan();
+    callback render();
+    callback resume(string);
+    callback select-asset(string);
+    callback add-reference(string);
+    callback remove-reference(string);
+    callback edit-asset(string);
+    callback open-asset(string);
+    callback import-asset(string, int);
+    callback rename-asset(string, string);
+    callback search-assets(string, int);
+    callback add-clip(string);
+    callback select-clip(int);
+    callback move-clip(int);
+    callback remove-clip();
+    callback set-trim();
+    callback export-cut();
+    callback save-api-settings(string, string, string);
+
+    in-out property <int> tab: 0;
+    in-out property <int> scope-level: 0;
+    in-out property <string> scope-label: "Workbench";
+    in-out property <string> shot-brief;
+    in-out property <string> status;
+    in-out property <string> scene-id;
+    in-out property <[StudioItem]> scenes;
+    in-out property <[StudioItem]> references;
+    in-out property <[StudioTakeItem]> takes;
+    in-out property <string> scene-title;
+    in-out property <string> brief;
+    in-out property <string> prompt;
+    in-out property <int> format-index: 0;
+    in-out property <int> aspect-index: 0;
+    in-out property <string> duration: "6";
+    in-out property <int> quality: 0;
+    in-out property <int> plan-count: 0;
+    in-out property <bool> planning: false;
+    in-out property <bool> review: false;
+
+    in-out property <[StudioAssetItem]> assets;
+    in-out property <string> asset-query;
+    in-out property <int> asset-filter: 0;
+    in-out property <string> asset-id;
+    in-out property <string> asset-name;
+    in-out property <string> asset-kind;
+    in-out property <image> preview;
+    in-out property <string> source-path;
+    in-out property <int> import-kind: 0;
+
+    in-out property <[StudioItem]> clips;
+    in-out property <int> clip-index: -1;
+    in-out property <string> clip-start: "0";
+    in-out property <string> clip-end;
+    in-out property <int> cut-aspect: 0;
+    in-out property <bool> exporting: false;
+
+    in-out property <string> model;
+    in-out property <string> bfl-key-status;
+    in-out property <string> openai-key-status;
+    in-out property <string> settings-status;
+}
+
+component Panel inherits Rectangle {
+    background: #1b2028;
+    border-color: #303844;
+    border-width: 1px;
+    border-radius: 9px;
+}
+
+component Title inherits Text {
+    color: #f2f4f6;
+    font-size: 19px;
+    font-weight: 650;
+    overflow: elide;
+}
+
+component Caption inherits Text {
+    color: #b6becb;
+    font-size: 12px;
+    wrap: word-wrap;
+}
+
+component FieldLabel inherits Text {
+    color: #edcc91;
+    font-weight: 620;
+    font-size: 12px;
+}
+
+component ListRow inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> selected;
+    callback clicked;
+    min-height: 48px;
+    border-radius: 5px;
+    border-width: selected ? 1px : 0px;
+    border-color: #e2b779;
+    background: selected ? #363027 : mouse.has-hover ? #303845 : #232a34;
+    VerticalLayout {
+        padding-left: 9px; padding-right: 9px; padding-top: 5px; padding-bottom: 5px;
+        spacing: 2px; alignment: center;
+        Text { text: root.title; color: #f0f3f5; font-size: 13px; overflow: elide; }
+        Text { text: root.detail; color: #b6becb; font-size: 11px; overflow: elide; }
+    }
+    mouse := TouchArea { clicked => { root.clicked(); } }
+}
+
+component SceneEditor inherits Panel {
+    ScrollView {
+        VerticalLayout {
+            padding: 14px; spacing: 10px;
+            Title { text: StudioState.scene-id == "" ? "New scene" : "Scene editor"; }
+            if StudioState.shot-brief != "": Caption { text: StudioState.shot-brief; }
+            LineEdit { text <=> StudioState.scene-title; placeholder-text: "Scene title"; }
+
+            FieldLabel { text: "Brief / edit direction"; }
+            TextEdit { text <=> StudioState.brief; height: 96px; }
+            HorizontalLayout {
+                spacing: 7px;
+                ComboBox { horizontal-stretch: 1; model: ["Image", "Video", "Animate still"]; current-index <=> StudioState.format-index; }
+                ComboBox { horizontal-stretch: 1; model: ["Auto", "16:9", "9:16", "1:1"]; current-index <=> StudioState.aspect-index; }
+                if StudioState.format-index != 0: LineEdit { width: 43px; text <=> StudioState.duration; }
+                if StudioState.format-index != 0: Text { text: "s"; color: #c5cbd4; vertical-alignment: center; }
+            }
+            HorizontalLayout {
+                spacing: 7px;
+                ComboBox { model: ["1 scene", "2 scenes", "3 scenes", "4 scenes", "5 scenes", "6 scenes"]; current-index <=> StudioState.plan-count; }
+                Button {
+                    horizontal-stretch: 1;
+                    text: StudioState.planning ? "Planning…" : "Plan with OpenAI";
+                    enabled: !StudioState.planning;
+                    clicked => { StudioState.plan(); }
+                }
+            }
+            Caption { text: "Planning sends the brief, catalog names and selected image previews to OpenAI."; }
+            FieldLabel { text: "FLUX prompt"; }
+            TextEdit { text <=> StudioState.prompt; height: 138px; }
+
+            FieldLabel { text: "References"; }
+            if StudioState.references.length == 0: Caption {
+                text: StudioState.format-index == 2 ? "Choose an image from Assets for the opening frame." : "Choose assets to guide generation or edit a take.";
+            }
+            for reference in StudioState.references: HorizontalLayout {
+                spacing: 6px;
+                Caption { text: reference.detail + " · " + reference.title; horizontal-stretch: 1; vertical-alignment: center; }
+                Button { text: "Remove"; clicked => { StudioState.remove-reference(reference.id); } }
+            }
+            HorizontalLayout {
+                spacing: 7px;
+                ComboBox { model: ["Fast", "Quality"]; current-index <=> StudioState.quality; }
+                Button { text: "Save"; clicked => { StudioState.save-scene(); } }
+                Button {
+                    horizontal-stretch: 1;
+                    text: "Render with FLUX"; primary: true;
+                    enabled: StudioState.prompt != "";
+                    clicked => { StudioState.review = true; }
+                }
+            }
+
+            if StudioState.takes.length > 0: FieldLabel { text: "Takes"; }
+            for take in StudioState.takes: Rectangle {
+                border-radius: 5px; background: #242d37; min-height: 56px;
+                VerticalLayout {
+                    padding: 8px; spacing: 5px;
+                    Text { text: take.title; color: #eff2f5; font-size: 13px; font-weight: 650; }
+                    Caption { text: take.detail; }
+                    if take.asset-id != "" || take.resumable: HorizontalLayout {
+                        spacing: 5px;
+                        if take.asset-id != "": Button { text: "Preview"; clicked => { StudioState.select-asset(take.asset-id); } }
+                        if take.asset-id != "": Button { text: "Make edit"; clicked => { StudioState.edit-asset(take.asset-id); } }
+                        if take.resumable: Button { text: "Resume"; clicked => { StudioState.resume(take.id); } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component CutEditor inherits Panel {
+    ScrollView {
+        VerticalLayout {
+            padding: 14px; spacing: 9px;
+            Title { text: "Clip sequence"; }
+            if StudioState.clips.length == 0: Caption { text: "Choose a video from Assets and add it to the cut."; }
+            for clip[i] in StudioState.clips: ListRow {
+                title: clip.title; detail: clip.detail; selected: StudioState.clip-index == i;
+                clicked => { StudioState.select-clip(i); }
+            }
+            if StudioState.clip-index >= 0: HorizontalLayout {
+                spacing: 6px;
+                Button { text: "Move up"; enabled: StudioState.clip-index > 0; clicked => { StudioState.move-clip(-1); } }
+                Button { text: "Move down"; enabled: StudioState.clip-index + 1 < StudioState.clips.length; clicked => { StudioState.move-clip(1); } }
+                Button { text: "Remove"; clicked => { StudioState.remove-clip(); } }
+            }
+            if StudioState.clip-index >= 0: FieldLabel { text: "Trim · seconds from source start"; }
+            if StudioState.clip-index >= 0: HorizontalLayout {
+                spacing: 6px;
+                LineEdit { text <=> StudioState.clip-start; placeholder-text: "Start"; }
+                LineEdit { text <=> StudioState.clip-end; placeholder-text: "End (optional)"; }
+                Button { text: "Apply"; clicked => { StudioState.set-trim(); } }
+            }
+            if StudioState.clips.length > 0: HorizontalLayout {
+                spacing: 7px;
+                ComboBox { model: ["16:9 landscape", "9:16 portrait", "1:1 square"]; current-index <=> StudioState.cut-aspect; }
+                Button {
+                    text: StudioState.exporting ? "Exporting…" : "Export MP4"; primary: true;
+                    enabled: !StudioState.exporting;
+                    clicked => { StudioState.export-cut(); }
+                }
+            }
+            if StudioState.clips.length > 0: Caption { text: "Exports at 720p with audio using local FFmpeg."; }
+        }
+    }
+}
+
+component AssetBrowser inherits Panel {
+    VerticalLayout {
+        padding: 12px; spacing: 8px;
+        Title { text: "Assets"; }
+        HorizontalLayout {
+            spacing: 5px;
+            LineEdit {
+                min-width: 0px; horizontal-stretch: 1; text <=> StudioState.asset-query; placeholder-text: "Search assets";
+                edited => { StudioState.search-assets(StudioState.asset-query, StudioState.asset-filter); }
+            }
+            ComboBox {
+                width: 85px; current-index <=> StudioState.asset-filter; model: ["All", "Image", "Video", "Audio"];
+                selected => { StudioState.search-assets(StudioState.asset-query, StudioState.asset-filter); }
+            }
+        }
+        ScrollView {
+            vertical-stretch: 1; min-height: 74px;
+            VerticalLayout {
+                spacing: 4px;
+                if StudioState.assets.length == 0: Caption { text: "No matching assets"; }
+                for asset in StudioState.assets: ListRow {
+                    title: asset.title; detail: asset.kind; selected: asset.id == StudioState.asset-id;
+                    clicked => { StudioState.select-asset(asset.id); }
+                }
+            }
+        }
+        if StudioState.asset-id != "": Rectangle { height: 1px; background: #414955; }
+        if StudioState.asset-kind == "image": Image {
+            height: 100px; source: StudioState.preview; image-fit: contain;
+        }
+        if StudioState.asset-id != "": HorizontalLayout {
+            spacing: 5px;
+            LineEdit { min-width: 0px; text <=> StudioState.asset-name; horizontal-stretch: 1; }
+            Button { text: "Rename"; clicked => { StudioState.rename-asset(StudioState.asset-id, StudioState.asset-name); } }
+        }
+        if StudioState.asset-id != "": HorizontalLayout {
+            spacing: 5px;
+            Button { text: "Open file"; clicked => { StudioState.open-asset(StudioState.asset-id); } }
+            if StudioState.tab == 0: Button {
+                text: "Use reference"; clicked => { StudioState.add-reference(StudioState.asset-id); }
+            }
+            if StudioState.tab == 1 && StudioState.asset-kind == "video": Button {
+                text: "Add to cut"; clicked => { StudioState.add-clip(StudioState.asset-id); }
+            }
+        }
+        if StudioState.tab == 0 && (StudioState.asset-kind == "image" || StudioState.asset-kind == "video"): Button {
+            text: "Start edit from asset";
+            clicked => { StudioState.edit-asset(StudioState.asset-id); }
+        }
+        Rectangle { height: 1px; background: #414955; }
+        FieldLabel { text: "Import local media"; }
+        LineEdit { text <=> StudioState.source-path; placeholder-text: "Paste a local file path"; }
+        HorizontalLayout {
+            spacing: 5px; ComboBox { model: ["Image", "Video", "Audio"]; current-index <=> StudioState.import-kind; }
+            Button { text: "Import"; clicked => { StudioState.import-asset(StudioState.source-path, StudioState.import-kind); } }
+        }
+    }
+}
+
+export component NexusStudio inherits Rectangle {
+    callback open-legacy(int);
+    callback open-home();
+    callback open-settings();
+    background: #13171e;
+    horizontal-stretch: 1;
+    VerticalLayout {
+        padding: 16px; spacing: 9px;
+        HorizontalLayout {
+            spacing: 7px;
+            Text { text: "Nexus Studio"; color: #f6f7f9; font-size: 27px; font-weight: 730; horizontal-stretch: 1; }
+            Button { text: "Conversations"; clicked => { root.open-legacy(0); } }
+            Button { text: "Characters"; clicked => { root.open-legacy(1); } }
+            Button { text: "Media"; clicked => { root.open-legacy(2); } }
+        }
+        HorizontalLayout {
+            spacing: 7px;
+            FieldLabel { text: StudioState.scope-label; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+            ComboBox {
+                width: 143px; model: ["Current shot", "Project", "Workbench"];
+                current-index <=> StudioState.scope-level;
+                selected => { StudioState.enter(); }
+            }
+            Button { text: "Projects & shots"; clicked => { root.open-home(); } }
+            Button { text: "Studio APIs"; clicked => { root.open-settings(); } }
+        }
+        HorizontalLayout {
+            spacing: 7px;
+            Button { text: "Storyboard"; enabled: StudioState.tab != 0; clicked => { StudioState.tab = 0; } }
+            Button { text: "Cut"; enabled: StudioState.tab != 1; clicked => { StudioState.tab = 1; } }
+            if StudioState.tab == 0: Button { text: "+ Scene"; clicked => { StudioState.new-scene(); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
+            spacing: 9px; vertical-stretch: 1;
+            if StudioState.tab == 0: Panel {
+                width: 154px;
+                VerticalLayout {
+                    padding: 9px; spacing: 7px;
+                    Title { text: "Scenes"; }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            spacing: 5px;
+                            if StudioState.scenes.length == 0: Caption { text: "Save a scene or plan a sequence from a brief."; }
+                            for scene in StudioState.scenes: ListRow {
+                                title: scene.title; detail: scene.detail; selected: scene.id == StudioState.scene-id;
+                                clicked => { StudioState.select-scene(scene.id); }
+                            }
+                        }
+                    }
+                }
+            }
+            if StudioState.tab == 0: SceneEditor { horizontal-stretch: 1; }
+            if StudioState.tab == 1: CutEditor { horizontal-stretch: 1; }
+            AssetBrowser { width: 248px; }
+        }
+        if StudioState.status != "": Caption { text: StudioState.status; }
+    }
+}
+
+export component StudioRenderReview inherits Rectangle {
+    background: #ae090c11;
+    TouchArea {}
+    Panel {
+        width: min(parent.width - 30px, 456px);
+        height: layout.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        layout := VerticalLayout {
+            padding: 18px; spacing: 10px;
+            Title { text: "Send render to Black Forest Labs?"; }
+            Caption { text: "FLUX receives the prompt and the selected reference files. Black Forest Labs charges credits for generation."; }
+            Caption { text: (StudioState.format-index == 0 ? "Image" : "Video · " + StudioState.duration + " s") + " · " + (StudioState.quality == 0 ? "Fast" : "Quality"); }
+            HorizontalLayout {
+                alignment: end; spacing: 7px;
+                Button { text: "Cancel"; clicked => { StudioState.review = false; } }
+                Button { text: "Confirm render"; primary: true; clicked => { StudioState.review = false; StudioState.render(); } }
+            }
+        }
+    }
+}
+
+export component StudioApiSettings inherits Panel {
+    private property <string> bfl-key;
+    private property <string> openai-key;
+    VerticalLayout {
+        padding: 14px; spacing: 8px;
+        Title { text: "Studio APIs"; }
+        Caption { text: "Set keys here or launch Portal with BFL_API_KEY and OPENAI_API_KEY. Saved keys live in the system keyring."; }
+        FieldLabel { text: "Black Forest Labs · " + StudioState.bfl-key-status; }
+        LineEdit { text <=> root.bfl-key; placeholder-text: "BFL API key"; input-type: password; }
+        FieldLabel { text: "OpenAI · " + StudioState.openai-key-status; }
+        LineEdit { text <=> root.openai-key; placeholder-text: "OpenAI API key"; input-type: password; }
+        FieldLabel { text: "Scene planning model"; }
+        LineEdit { text <=> StudioState.model; }
+        Button {
+            text: "Save Studio APIs";
+            clicked => {
+                StudioState.save-api-settings(root.bfl-key, root.openai-key, StudioState.model);
+                root.bfl-key = ""; root.openai-key = "";
+            }
+        }
+        if StudioState.settings-status != "": Caption { text: StudioState.settings-status; }
+    }
+}

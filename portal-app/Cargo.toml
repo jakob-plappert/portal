@@ -8,6 +8,7 @@ build = "build.rs"
 arboard = { version = "3.6", default-features = false }
 slint = "1.18"
 base64 = "0.23"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 keyring = "4.2"
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

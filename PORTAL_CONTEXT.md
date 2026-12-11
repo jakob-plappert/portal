@@ -21,17 +21,16 @@ not a browser shell, an arbitrary command runner, or a dynamic plugin host.
 The current application areas are Home, Nexus, Compute, and Settings:
 
 - Home provides the existing filesystem-backed Project -> Shot workflow.
-- Nexus is an AI Content Studio: a chat-first content-generation workspace for
-  conversations, characters, reference media, generation jobs, and generated
-  media.
-- Compute presents Nexus's RunPod setup, infrastructure, and job history.
-- Settings presents Nexus compute credentials, preflight diagnostics, manual
-  endpoint fallbacks, prompt-compiler configuration, and local storage tools.
+- Nexus Studio is the default Nexus view. It owns storyboards, scene prompts,
+  reference assets, generation takes, and local video cuts. Conversations,
+  characters, and the original media library remain available inside Nexus.
+- Compute presents the RunPod setup, infrastructure, and local job history.
+- Settings configures the Studio APIs alongside RunPod and local storage.
 
-Nexus has an implemented RunPod and FLUX.2 TextToImage path. Image-to-image and
-video modes are represented in domain and UI models but do not have production
-workers in this repository. Chat messages persist locally; no production local
-conversational LLM or prompt compiler is implemented.
+The Studio sends image and video generation and prompt-directed edits directly
+to Black Forest Labs FLUX 3.1. OpenAI turns a brief and selected references into
+a saved, editable storyboard. Home still owns Project -> Shot data. Nexus
+associates its own scenes and cuts with a workbench, project, or existing shot.
 
 ## Current version and status
 
@@ -54,23 +53,27 @@ Status terms in this document are deliberate:
 | Nexus local persistence | IMPLEMENTED | App-scoped SQLite, settings, infrastructure identity, and ordinary media files. |
 | Conversations and messages | IMPLEMENTED | Local SQLite persistence; chat does not invent assistant replies. |
 | Character database and references | IMPLEMENTED | Character CRUD subset plus image reference associations. |
-| Media library | IMPLEMENTED | Local import, metadata, thumbnails/previews, and generated-image display. |
+| Media library | IMPLEMENTED | Import, asset names and search, image previews, OS media playback, reusable references and generated takes. |
+| Nexus storyboard | IMPLEMENTED | Local scenes by workbench, project or shot, editable prompts, reference lists, and job snapshots. |
+| OpenAI scene planning | IMPLEMENTED | Structured scene proposals from a brief, eligible asset metadata and selected image previews. Live verification is pending. |
+| Direct FLUX 3.1 image and video | IMPLEMENTED | Images, video with audio, opening-frame animation, and prompt-directed edits. Live verification is pending. |
+| Local cut and export | IMPLEMENTED | Ordered clips, time trims, and H.264/AAC MP4 export with FFmpeg. |
 | Generation jobs | IMPLEMENTED | Durable states, remote IDs, metrics, failure details, and restart reconciliation. |
 | RunPod/GHCR/local preflight | IMPLEMENTED | Read-only diagnostics, anonymous OCI Bearer flow, discovery, permission reads, and storage probes. |
 | RunPod infrastructure planning/provisioning | IMPLEMENTED | Discover -> Plan -> Confirm -> Apply for a Network Volume and managed FLUX endpoint. |
 | FLUX.2 TextToImage worker | IMPLEMENTED | Fixed ComfyUI API workflow and Network Volume model bootstrap. |
 | Real end-to-end FLUX generation | READY FOR LIVE TEST / NOT YET VERIFIED | Code and tests are present, but the repository records no completed live RunPod image with locally rendered PNG. |
-| ImageToImage | PARTIAL | Mode and FLUX catalog capability are modeled; the deployed worker explicitly rejects it. |
+| RunPod ImageToImage | PARTIAL | Mode and FLUX catalog capability are modeled; the deployed worker explicitly rejects it. |
 | LTX video | PLANNED | Catalog/domain entries only; no LTX worker or workflow. |
 | Wan video | PLANNED | Catalog/domain entries only; no Wan worker or workflow. |
 | Local conversational LLM | PLANNED | Contract direction and a minimal llama.cpp container placeholder exist; no production integration or model download. |
-| Production prompt compiler | PLANNED | Serializable request/result types and settings exist; no compiler execution path is implemented. |
+| Legacy conversation prompt compiler | PLANNED | Local HTTP and RunPod compiler settings and contracts are present. |
 
 ## Repository map
 
 | Path | Ownership |
 | --- | --- |
-| `portal-app/` | The authoritative desktop application: UI, internal app catalog, local state, Project -> Shot data, Nexus SQLite, characters, media, jobs, RunPod orchestration, confirmations, and provider resource IDs. |
+| `portal-app/` | The authoritative desktop application: UI, internal app catalog, local state, Project -> Shot data, Nexus SQLite, characters, media, jobs, scene planning, FLUX and RunPod orchestration, and local video export. |
 | `portal-comfy-worker/` | A narrow remote compute adapter. It validates `MediaWorkerRequest`, maps supported input into a fixed ComfyUI workflow, and returns `MediaWorkerResponse`. It does not own Portal domain state. |
 | `portal-llm-worker/` | The future prompt/scene compiler direction. It currently contains only a minimal llama.cpp server container definition and is not Portal's source of truth. |
 | `docs/` | Domain and contributor documentation. `runpod-nexus.md` is the detailed RunPod operational guide. |
@@ -87,9 +90,9 @@ arbitrary plugins, manifests, shared libraries, scripts, or external UI code.
 | ID | Display name | Purpose | Storage ownership | Current status | Important entry points |
 | --- | --- | --- | --- | --- | --- |
 | `home` | Home | Project and Shot creation/opening | Existing shell-level `portaldata/projects/`; no `apps/home/` directory | IMPLEMENTED | `app_catalog.rs`, `main.rs`, `project.rs`, `shot.rs`, `ui/main.slint` |
-| `nexus` | Nexus | AI Content Studio and generation workspace | `portaldata/apps/nexus/` | IMPLEMENTED, with deferred backends | `app_state.rs`, `nexus_ui.rs`, `storage.rs`, `generation.rs`, `ui/main.slint` |
+| `nexus` | Nexus | Scene studio, asset library, cut and generation workspace | `portaldata/apps/nexus/` | IMPLEMENTED | `studio_ui.rs`, `studio.rs`, `storage.rs`, `ui/studio.slint` |
 | `compute` | Compute | View and control Nexus RunPod setup and jobs | Reads Nexus-owned state; no `apps/compute/` directory | IMPLEMENTED | `nexus_ui.rs`, `setup.rs`, `provisioning.rs`, `runpod.rs`, `ui/main.slint` |
-| `settings` | Settings | Configure Nexus compute and inspect local storage/diagnostics | Nexus settings plus OS keyring; no `apps/settings/` directory | IMPLEMENTED | `settings.rs`, `setup.rs`, `platform.rs`, `nexus_ui.rs`, `ui/main.slint` |
+| `settings` | Settings | Configure Studio APIs and RunPod, and inspect local storage and diagnostics | Nexus settings plus OS keyring; no `apps/settings/` directory | IMPLEMENTED | `settings.rs`, `setup.rs`, `platform.rs`, `nexus_ui.rs`, `ui/main.slint` |
 
 The catalog supplies stable IDs, display metadata, optional storage IDs, and
 the Rust-to-Slint navigation mapping. Page bodies remain explicit Slint
@@ -124,8 +127,8 @@ explicit. Apps without durable state do not get empty directories.
 Nexus stores metadata in SQLite and media as ordinary files. `settings.toml`
 contains non-secret configuration. `infrastructure.toml` contains non-secret
 RunPod resource identities and verification metadata. API keys and tokens
-belong in the operating system keyring; the `RUNPOD_API_KEY` environment
-variable is a non-persistent fallback. Secrets are not stored in app
+belong in the operating system keyring. The environment fallbacks are
+`BFL_API_KEY`, `OPENAI_API_KEY`, and `RUNPOD_API_KEY`. Secrets are not stored in app
 directories or SQLite.
 
 `PortalPaths::initialize` creates the Nexus directories and `shared/`. On
@@ -145,7 +148,8 @@ uses `portaldata/projects/`.
   `MediaAsset`s and a typed role; they do not duplicate the media file.
 - `MediaAsset` is metadata for an ordinary local image, video, or audio file.
   It records a safe relative path, source, optional job/model, dimensions,
-  duration, and MIME type. SQLite does not hold media BLOBs.
+  duration, MIME type, and an optional library name. Media bytes live in
+  ordinary files.
 - `GenerationJob` is the durable lifecycle record. It holds intent-related
   fields, provider state, remote ID, output media ID, error, and available cost
   metrics. Its modeled states include Draft, Preparing, Queued, Running,
@@ -157,10 +161,51 @@ uses `portaldata/projects/`.
   intent.
 
 Five `GenerationMode` variants are modeled: TextToImage, ImageToImage,
-TextToVideo, ImageToVideo, and VideoToVideo. Only FLUX.2 TextToImage is backed
-by the current worker. Model profiles for FLUX.2, LTX-2.5, and Wan 2.2 express
-validation and future capability metadata; a profile is not proof that a
-backend exists.
+TextToVideo, ImageToVideo, and VideoToVideo. The direct Studio path uses FLUX
+3.1 Image or Video. The RunPod worker implements FLUX.2 TextToImage, and the
+RunPod model catalog also describes future capabilities.
+
+## Nexus Studio workflow
+
+1. Open Nexus Studio or use **Open in Nexus Studio** from a Home shot. Use the
+   scope selector for a project-wide storyboard and cut or the general
+   workbench.
+2. Import reference media from a local path. Give assets searchable names.
+   Select an image to preview it or open a media file in the default desktop
+   application.
+3. Enter a brief and choose image, video, or opening-frame animation. Save or
+   write the FLUX prompt manually, or plan one to six scenes with OpenAI.
+   Each generated scene is stored with its own editable title, description,
+   prompt, format, and ordered references. Video plans can select image,
+   video and audio references. The default planning model is `gpt-5.4-mini`.
+4. Review the prompt and choose **Render with FLUX**. Confirm the paid request.
+   Completed image and video takes appear in Assets and under their scene.
+   Start an edit from a take or other asset to reuse the original as a
+   reference and save the result as its own asset.
+5. On **Cut**, add video assets, order them, enter optional trim times in
+   seconds and export an MP4. FFmpeg and ffprobe must be on PATH. The exporter
+   normalizes clips to the chosen 720p layout at 24 fps and preserves their
+   audio, filling silent clips with silence. The export appears in Assets.
+
+Studio planning and rendering require separate API keys, configured in
+**Settings → Studio APIs** or supplied in the process environment. A Studio
+render uses the Black Forest Labs API directly. Its job records the provider,
+the remote task ID, the returned polling URL, and credits when provided.
+Portal stores the remote ID and polling URL together, resumes accepted jobs
+after restart, and ingests the downloaded asset before marking a job
+completed. A request interrupted before Portal receives an ID can require
+checking Black Forest Labs before submitting another paid request.
+
+SQLite schema version 3 adds scene and cut records keyed by the existing
+project folder and shot number, optional asset labels, and immutable FLUX
+render snapshots linked to generation jobs. The scene and cut records store
+references as asset IDs. Export staging uses the existing Nexus temp
+directory. Key material lives in the OS keyring or process environment.
+
+See the [FLUX 3.1 Image API](https://docs.bfl.ai/api-reference/utility/generate-an-image-with-flux-3-1),
+[FLUX 3.1 Video API](https://docs.bfl.ai/api-reference/utility/generate-a-video-with-flux-3-1),
+and [OpenAI structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs).
+
 
 ## RunPod architecture
 
@@ -221,8 +266,16 @@ milestone does not alter worker runtime behavior.
 - Portal/Rust is authoritative over UI actions, local files, SQLite, projects,
   conversations, jobs, confirmations, and provider resource IDs.
 - An LLM never receives arbitrary shell or filesystem access.
-- RunPod API keys stay in the OS keyring or process environment and are never
-  written to SQLite, TOML settings, diagnostics, or documentation.
+- Provider keys stay in the OS keyring or process environment.
+- Scene planning sends the brief, shot context, names and media types from
+  eligible library assets, and small previews of explicitly selected images
+  to OpenAI. Portal validates all proposed reference IDs against that catalog.
+- A confirmed FLUX render uploads the reviewed prompt and selected reference
+  files. Portal restricts authenticated polling to BFL API hosts and accepts
+  downloads from BFL delivery hosts using a separate request without API keys.
+- Local cuts pass file paths and numeric trim ranges as separate FFmpeg
+  arguments. Portal generates the concat manifest and limits input protocols
+  and container formats.
 - Workers know only their versioned request and response contracts. They do
   not know Portal projects, conversations, characters, or database structure.
 - Remote output kind, MIME type, header, and size are validated before local
@@ -241,7 +294,11 @@ milestone does not alter worker runtime behavior.
 | Global runtime state/startup | `portal-app/src/app_state.rs`, `portal-app/src/main.rs` |
 | App-scoped paths or migration | `portal-app/src/paths.rs` |
 | Home projects and shots | `portal-app/src/project.rs`, `portal-app/src/shot.rs`, `portal-app/src/main.rs` |
-| Nexus callbacks and Rust/Slint projections | `portal-app/src/nexus_ui.rs` |
+| Nexus Studio workflow and Rust/Slint projections | `portal-app/src/studio_ui.rs`, `portal-app/ui/studio.slint` |
+| FLUX 3.1 requests and recovery | `portal-app/src/bfl.rs` |
+| OpenAI storyboard planning | `portal-app/src/scene_planner.rs` |
+| Local video cutting | `portal-app/src/studio_cut.rs` |
+| Nexus legacy callbacks and Rust/Slint projections | `portal-app/src/nexus_ui.rs` |
 | Nexus SQLite/domain persistence | `portal-app/src/storage.rs` |
 | Generation modes and intent | `portal-app/src/generation.rs`, `portal-app/src/model_catalog.rs` |
 | Worker contract | `portal-app/src/worker_contract.rs` |
@@ -260,12 +317,17 @@ milestone does not alter worker runtime behavior.
 
 - The real RunPod provisioning-to-visible-PNG path is ready for a human live
   test but is not verified by repository evidence.
-- The remote worker implements only FLUX.2 TextToImage. ImageToImage, LTX, Wan,
-  and all video generation paths have no worker implementation.
+- Studio's direct OpenAI and Black Forest Labs integrations are ready for a
+  credentialed live test. Current automated tests exercise local storage,
+  provider request and response boundaries, and real FFmpeg export.
+- Studio provides prompt-based edits and a linear clip cut. Video playback
+  opens in the system's media player.
+- The RunPod worker implements FLUX.2 TextToImage. RunPod ImageToImage,
+  LTX, and Wan are deferred.
 - The current worker transport embeds PNG data and caps it at 25 MiB; large
   video artifact transport is deferred.
-- Prompt compiler modes and contracts exist, but there is no production local
-  or remote compiler integration and no production conversational LLM.
+- The legacy conversation has local messages. A conversational assistant and
+  legacy local/RunPod compiler execution are still planned.
 - Portal has no automatic provider-resource deletion UI.
 - The internal app catalog is compile-time by design; there is no dynamic
   plugin system.
@@ -275,8 +337,8 @@ milestone does not alter worker runtime behavior.
 ## Roadmap — non-authoritative / subject to change
 
 - Human-verify the complete live FLUX.2 path and record only confirmed facts.
-- Add production prompt compilation and conversational assistance while
-  preserving Rust authority and narrow structured boundaries.
+- Verify the OpenAI planning and Black Forest Labs render-to-asset paths with
+  real provider requests.
 - Add image-guided and video workers only with explicit contracts, local final
   output ownership, and truthful capability status.
 - Add future internal apps through the compile-time catalog and app-scoped

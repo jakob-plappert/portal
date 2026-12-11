@@ -1,5 +1,6 @@
 mod app_catalog;
 mod app_state;
+mod bfl;
 mod generation;
 mod media_library;
 mod model_catalog;
@@ -12,10 +13,14 @@ mod provisioning;
 mod registry_preflight;
 mod runpod;
 mod runpod_infrastructure;
+mod scene_planner;
 mod settings;
 mod setup;
 mod shot;
 mod storage;
+mod studio;
+mod studio_cut;
+mod studio_ui;
 mod worker_contract;
 
 use std::cell::RefCell;
@@ -68,6 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Nexus wiring is kept in its own concrete module so the existing
     // Project -> Shot workflow remains readable and independently teachable.
     nexus_ui::setup(&window, Rc::clone(&state))?;
+    studio_ui::setup(&window, Rc::clone(&state))?;
 
     if let Err(error) = refresh_project_list(&window) {
         eprintln!("Could not load project list: {error}");

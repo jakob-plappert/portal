@@ -11,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::generation::{GenerationMode, MediaKind};
+use crate::studio::{StudioCut, StudioRender, StudioScene, StudioScope};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Character {
@@ -80,6 +81,7 @@ pub struct MediaAsset {
     pub height: Option<u32>,
     pub duration_seconds: Option<f64>,
     pub mime_type: Option<String>,
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +96,7 @@ pub struct NewMediaAsset {
     pub height: Option<u32>,
     pub duration_seconds: Option<f64>,
     pub mime_type: Option<String>,
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,7 +243,7 @@ impl NexusStore {
             )
         })?;
         connection
-            .execute_batch("PRAGMA foreign_keys = ON;")
+            .execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
             .map_err(|error| format!("Could not enable SQLite foreign keys: {error}"))?;
         Ok(connection)
     }
@@ -337,6 +340,11 @@ impl NexusStore {
                 row.get(0)
             })
             .map_err(|error| format!("Could not read Nexus schema version: {error}"))?;
+        if !(1..=3).contains(&version) {
+            return Err(format!(
+                "Nexus database schema version {version} is not supported by this Portal build."
+            ));
+        }
         if version == 1 {
             transaction
                 .execute_batch(
@@ -346,10 +354,40 @@ impl NexusStore {
                      UPDATE schema_version SET version=2;",
                 )
                 .map_err(|error| format!("Could not migrate Nexus schema to version 2: {error}"))?;
-        } else if version != 2 {
-            return Err(format!(
-                "Nexus database schema version {version} is not supported by this Portal build."
-            ));
+        }
+        if version <= 2 {
+            // Scene ordering is the insertion order within a Project -> Shot.
+            // Provider state is separate from the shared generation job table.
+            transaction
+                .execute_batch(
+                    "ALTER TABLE media_assets ADD COLUMN label TEXT;
+                     CREATE TABLE studio_scenes (
+                         id TEXT PRIMARY KEY,
+                         project_folder TEXT NOT NULL,
+                         shot_number INTEGER NOT NULL,
+                         draft TEXT NOT NULL
+                     );
+                     CREATE INDEX studio_scenes_by_scope
+                         ON studio_scenes(project_folder, shot_number);
+                     CREATE TABLE studio_renders (
+                         job_id TEXT PRIMARY KEY REFERENCES generation_jobs(id),
+                         scene_id TEXT NOT NULL REFERENCES studio_scenes(id),
+                         draft TEXT NOT NULL,
+                         polling_url TEXT,
+                         credits REAL
+                     );
+                     CREATE INDEX studio_renders_by_scene ON studio_renders(scene_id);
+                     CREATE UNIQUE INDEX studio_output_per_job ON media_assets(generation_job_id)
+                         WHERE model_id IN ('flux-3.1-image', 'flux-3.1-video');
+                     CREATE TABLE studio_cuts (
+                         project_folder TEXT NOT NULL,
+                         shot_number INTEGER NOT NULL,
+                         cut TEXT NOT NULL,
+                         PRIMARY KEY(project_folder, shot_number)
+                     );
+                     UPDATE schema_version SET version=3;",
+                )
+                .map_err(|error| format!("Could not migrate Nexus schema to version 3: {error}"))?;
         }
 
         transaction
@@ -457,8 +495,8 @@ impl NexusStore {
             .execute(
                 "INSERT INTO media_assets(
                     id, media_kind, relative_path, source, generation_job_id, model_id,
-                    created_at, width, height, duration_seconds, mime_type
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    created_at, width, height, duration_seconds, mime_type, label
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     new_asset.id,
                     new_asset.kind.to_string(),
@@ -471,6 +509,7 @@ impl NexusStore {
                     new_asset.height,
                     new_asset.duration_seconds,
                     new_asset.mime_type,
+                    new_asset.label,
                 ],
             )
             .map_err(|error| format!("Could not save media metadata: {error}"))?;
@@ -486,6 +525,7 @@ impl NexusStore {
             height: new_asset.height,
             duration_seconds: new_asset.duration_seconds,
             mime_type: new_asset.mime_type.clone(),
+            label: new_asset.label.clone(),
         })
     }
 
@@ -494,7 +534,7 @@ impl NexusStore {
         let raw = connection
             .query_row(
                 "SELECT id, media_kind, relative_path, source, generation_job_id, model_id,
-                        created_at, width, height, duration_seconds, mime_type
+                        created_at, width, height, duration_seconds, mime_type, label
                  FROM media_assets WHERE id=?1",
                 [id],
                 media_row,
@@ -509,7 +549,7 @@ impl NexusStore {
         let mut statement = connection
             .prepare(
                 "SELECT id, media_kind, relative_path, source, generation_job_id, model_id,
-                        created_at, width, height, duration_seconds, mime_type
+                        created_at, width, height, duration_seconds, mime_type, label
                  FROM media_assets ORDER BY created_at DESC, id DESC",
             )
             .map_err(|error| format!("Could not prepare media query: {error}"))?;
@@ -583,7 +623,7 @@ impl NexusStore {
         let mut statement = connection
             .prepare(
                 "SELECT m.id, m.media_kind, m.relative_path, m.source, m.generation_job_id,
-                        m.model_id, m.created_at, m.width, m.height, m.duration_seconds, m.mime_type
+                        m.model_id, m.created_at, m.width, m.height, m.duration_seconds, m.mime_type, m.label
                  FROM media_assets m
                  JOIN character_references r ON r.media_asset_id=m.id
                  WHERE r.character_id=?1 ORDER BY r.created_at",
@@ -734,12 +774,32 @@ impl NexusStore {
         compiled_prompt: Option<&str>,
         seed: Option<u64>,
     ) -> Result<GenerationJob, String> {
+        Self::insert_job(
+            &self.connection()?,
+            "runpod",
+            mode,
+            model_id,
+            user_idea,
+            compiled_prompt,
+            seed,
+        )
+    }
+
+    fn insert_job(
+        connection: &Connection,
+        provider: &str,
+        mode: GenerationMode,
+        model_id: &str,
+        user_idea: &str,
+        compiled_prompt: Option<&str>,
+        seed: Option<u64>,
+    ) -> Result<GenerationJob, String> {
         let now = now_timestamp()?;
         let job = GenerationJob {
             id: Uuid::new_v4().to_string(),
             mode,
             model_id: model_id.to_string(),
-            provider: String::from("runpod"),
+            provider: provider.into(),
             status: JobStatus::Draft,
             user_idea: user_idea.to_string(),
             compiled_prompt: non_empty(compiled_prompt),
@@ -754,7 +814,7 @@ impl NexusStore {
             execution_time_ms: None,
         };
         let seed_i64 = seed.map(seed_to_i64).transpose()?;
-        self.connection()?
+        connection
             .execute(
                 "INSERT INTO generation_jobs(
                     id, generation_mode, model_id, provider, status, user_idea,
@@ -902,12 +962,236 @@ impl NexusStore {
             .collect()
     }
 
+    pub fn studio_job_asset(&self, job_id: &str) -> Result<Option<MediaAsset>, String> {
+        let raw = self
+            .connection()?
+            .query_row(
+                "SELECT id, media_kind, relative_path, source, generation_job_id, model_id,
+                        created_at, width, height, duration_seconds, mime_type, label
+                 FROM media_assets WHERE generation_job_id=?1
+                    AND model_id IN ('flux-3.1-image', 'flux-3.1-video')",
+                [job_id],
+                media_row,
+            )
+            .optional()
+            .map_err(|error| format!("Could not find the locally saved render: {error}"))?;
+        raw.map(parse_media_row).transpose()
+    }
+
+    pub fn rename_media(&self, id: &str, label: &str) -> Result<(), String> {
+        let label = label.trim();
+        if label.is_empty() || label.chars().count() > 160 {
+            return Err("Enter an asset name of up to 160 characters.".into());
+        }
+        let changed = self
+            .connection()?
+            .execute(
+                "UPDATE media_assets SET label=?2 WHERE id=?1",
+                params![id, label],
+            )
+            .map_err(|error| format!("Could not rename the asset: {error}"))?;
+        if changed != 1 {
+            return Err("Asset not found.".into());
+        }
+        Ok(())
+    }
+
+    pub fn studio_scenes(&self, scope: &StudioScope) -> Result<Vec<StudioScene>, String> {
+        let connection = self.connection()?;
+        let mut query = connection
+            .prepare(
+                "SELECT id, draft FROM studio_scenes WHERE project_folder=?1 AND shot_number=?2
+                 ORDER BY rowid",
+            )
+            .map_err(|error| format!("Could not prepare the storyboard query: {error}"))?;
+        let rows = query
+            .query_map(params![scope.project_folder, scope.shot_number], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| format!("Could not read the storyboard: {error}"))?;
+        collect_rows(rows, "studio scenes")?
+            .into_iter()
+            .map(|(id, draft)| {
+                let draft = serde_json::from_str(&draft)
+                    .map_err(|error| format!("Could not read scene: {error}"))?;
+                Ok(StudioScene { id, draft })
+            })
+            .collect()
+    }
+
+    pub fn save_studio_scenes(
+        &self,
+        scope: &StudioScope,
+        scenes: &[StudioScene],
+    ) -> Result<(), String> {
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        // A multi-scene plan must appear as a complete storyboard, even if a
+        // write fails midway. Dropping an uncommitted transaction rolls it back.
+        for scene in scenes {
+            scene.draft.validate()?;
+            let draft = serde_json::to_string(&scene.draft).map_err(|error| error.to_string())?;
+            let changed = transaction
+                .execute(
+                    "INSERT INTO studio_scenes(id, project_folder, shot_number, draft)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(id) DO UPDATE SET draft=excluded.draft
+                     WHERE studio_scenes.project_folder=excluded.project_folder
+                       AND studio_scenes.shot_number=excluded.shot_number",
+                    params![scene.id, scope.project_folder, scope.shot_number, draft],
+                )
+                .map_err(|error| format!("Could not save scene: {error}"))?;
+            if changed != 1 {
+                return Err("This scene belongs to a different shot.".into());
+            }
+        }
+        transaction.commit().map_err(|error| error.to_string())
+    }
+
+    pub fn create_studio_render(
+        &self,
+        scene: &StudioScene,
+        assets: &[MediaAsset],
+    ) -> Result<StudioRender, String> {
+        scene.draft.validate_render(assets)?;
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        // Both inserts share a transaction. The common job list always has a
+        // matching immutable scene snapshot for every Black Forest Labs job.
+        let job = Self::insert_job(
+            &transaction,
+            "bfl",
+            scene.draft.format.generation_mode(assets),
+            scene.draft.format.model(),
+            &scene.draft.brief,
+            Some(&scene.draft.prompt),
+            None,
+        )?;
+        let snapshot = serde_json::to_string(&scene.draft).map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "INSERT INTO studio_renders(job_id, scene_id, draft) VALUES (?1, ?2, ?3)",
+                params![job.id, scene.id, snapshot],
+            )
+            .map_err(|error| format!("Could not link the render to the scene: {error}"))?;
+        transaction.commit().map_err(|error| error.to_string())?;
+        Ok(StudioRender {
+            job_id: job.id,
+            scene_id: scene.id.clone(),
+            draft: scene.draft.clone(),
+            polling_url: None,
+            credits: None,
+        })
+    }
+
+    pub fn record_studio_submission(
+        &self,
+        job_id: &str,
+        remote_id: &str,
+        polling_url: &str,
+        credits: Option<f64>,
+    ) -> Result<(), String> {
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "UPDATE studio_renders SET polling_url=?2, credits=?3 WHERE job_id=?1",
+                params![job_id, polling_url, credits],
+            )
+            .map_err(|error| format!("Could not record FLUX polling URL: {error}"))?;
+        transaction
+            .execute(
+                "UPDATE generation_jobs SET status='queued', remote_job_id=?2, updated_at=?3
+                 WHERE id=?1",
+                params![job_id, remote_id, now_timestamp()?],
+            )
+            .map_err(|error| format!("Could not record FLUX task ID: {error}"))?;
+        transaction.commit().map_err(|error| error.to_string())
+    }
+
+    pub fn update_studio_credits(&self, job_id: &str, credits: f64) -> Result<(), String> {
+        self.connection()?
+            .execute(
+                "UPDATE studio_renders SET credits=?2 WHERE job_id=?1",
+                params![job_id, credits],
+            )
+            .map_err(|error| format!("Could not record FLUX credits: {error}"))?;
+        Ok(())
+    }
+
+    pub fn studio_renders(&self) -> Result<Vec<StudioRender>, String> {
+        let connection = self.connection()?;
+        let mut query = connection
+            .prepare("SELECT job_id, scene_id, draft, polling_url, credits FROM studio_renders ORDER BY rowid DESC")
+            .map_err(|error| error.to_string())?;
+        let rows = query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<f64>>(4)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        collect_rows(rows, "studio renders")?
+            .into_iter()
+            .map(|(job_id, scene_id, draft, polling_url, credits)| {
+                let draft = serde_json::from_str(&draft).map_err(|error| error.to_string())?;
+                Ok(StudioRender {
+                    job_id,
+                    scene_id,
+                    draft,
+                    polling_url,
+                    credits,
+                })
+            })
+            .collect()
+    }
+
+    pub fn studio_cut(&self, scope: &StudioScope) -> Result<StudioCut, String> {
+        let serialized: Option<String> = self
+            .connection()?
+            .query_row(
+                "SELECT cut FROM studio_cuts WHERE project_folder=?1 AND shot_number=?2",
+                params![scope.project_folder, scope.shot_number],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| format!("Could not open the cut: {error}"))?;
+        // No row is the normal starting point for a new Project -> Shot.
+        serialized
+            .map(|cut| serde_json::from_str(&cut).map_err(|error| error.to_string()))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    pub fn save_studio_cut(&self, scope: &StudioScope, cut: &StudioCut) -> Result<(), String> {
+        let serialized = serde_json::to_string(cut).map_err(|error| error.to_string())?;
+        self.connection()?
+            .execute(
+                "INSERT INTO studio_cuts(project_folder, shot_number, cut) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(project_folder, shot_number) DO UPDATE SET cut=excluded.cut",
+                params![scope.project_folder, scope.shot_number, serialized],
+            )
+            .map_err(|error| format!("Could not save the cut: {error}"))?;
+        Ok(())
+    }
+
     pub fn non_terminal_remote_jobs(&self) -> Result<Vec<GenerationJob>, String> {
         Ok(self
             .list_jobs()?
             .into_iter()
             .filter(|job| {
-                job.remote_job_id.is_some()
+                job.provider == "runpod"
+                    && job.remote_job_id.is_some()
                     && !matches!(
                         job.status,
                         JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled
@@ -929,6 +1213,7 @@ type RawMediaRow = (
     Option<u32>,
     Option<f64>,
     Option<String>,
+    Option<String>,
 );
 
 fn media_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawMediaRow> {
@@ -944,6 +1229,7 @@ fn media_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawMediaRow> {
         row.get(8)?,
         row.get(9)?,
         row.get(10)?,
+        row.get(11)?,
     ))
 }
 
@@ -960,6 +1246,7 @@ fn parse_media_row(row: RawMediaRow) -> Result<MediaAsset, String> {
         height: row.8,
         duration_seconds: row.9,
         mime_type: row.10,
+        label: row.11,
     })
 }
 
@@ -1013,8 +1300,103 @@ mod tests {
                 height: Some(512),
                 duration_seconds: None,
                 mime_type: Some(String::from("image/png")),
+                label: None,
             })
             .expect("media metadata should save")
+    }
+
+    #[test]
+    fn studio_migration_preserves_existing_assets_and_runpod_jobs() {
+        let (_directory, store) = store();
+        let old_asset = image(&store, "old-image");
+        let runpod = store
+            .create_job(
+                GenerationMode::TextToImage,
+                "flux-2-dev",
+                "A brief",
+                None,
+                None,
+            )
+            .unwrap();
+        // Recreate the previous schema around real pre-existing records.
+        store
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE studio_renders;
+             DROP TABLE studio_scenes;
+             DROP TABLE studio_cuts;
+             DROP INDEX studio_output_per_job;
+             ALTER TABLE media_assets DROP COLUMN label;
+             UPDATE schema_version SET version=2;",
+            )
+            .unwrap();
+        let reopened = NexusStore::open(store.database_path()).unwrap();
+        assert_eq!(
+            reopened.media_asset(&old_asset.id).unwrap(),
+            Some(old_asset)
+        );
+        assert_eq!(reopened.list_jobs().unwrap(), vec![runpod]);
+        assert!(
+            reopened
+                .studio_scenes(&StudioScope::default())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn scenes_are_shot_scoped_and_render_recovery_uses_the_original_draft() {
+        let (_directory, store) = store();
+        let first = StudioScope {
+            project_folder: "harbor".into(),
+            shot_number: 1,
+        };
+        let other = StudioScope {
+            shot_number: 2,
+            ..first.clone()
+        };
+        let mut scene = StudioScene {
+            id: "scene".into(),
+            draft: crate::studio::SceneDraft {
+                title: "Harbor dawn".into(),
+                prompt: "Wide shot at first light".into(),
+                ..Default::default()
+            },
+        };
+        store
+            .save_studio_scenes(&first, std::slice::from_ref(&scene))
+            .unwrap();
+        assert!(store.studio_scenes(&other).unwrap().is_empty());
+        assert!(
+            store
+                .save_studio_scenes(&other, std::slice::from_ref(&scene))
+                .is_err()
+        );
+
+        let render = store.create_studio_render(&scene, &[]).unwrap();
+        let url = "https://api.eu.bfl.ai/v1/get_result?id=task";
+        store
+            .record_studio_submission(&render.job_id, "task", url, Some(1.0))
+            .unwrap();
+        scene.draft.prompt = "New direction".into();
+        store
+            .save_studio_scenes(&first, std::slice::from_ref(&scene))
+            .unwrap();
+
+        let reopened = NexusStore::open(store.database_path()).unwrap();
+        let pending = reopened.studio_renders().unwrap();
+        assert_eq!(pending[0].polling_url.as_deref(), Some(url));
+        assert_eq!(pending[0].draft.prompt, "Wide shot at first light");
+        assert_eq!(
+            reopened.studio_scenes(&first).unwrap()[0].draft.prompt,
+            "New direction"
+        );
+        assert_eq!(
+            reopened.list_jobs().unwrap()[0].remote_job_id.as_deref(),
+            Some("task")
+        );
+        assert!(reopened.non_terminal_remote_jobs().unwrap().is_empty());
     }
 
     #[test]

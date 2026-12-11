@@ -43,6 +43,7 @@ impl MediaLibrary {
         let relative_path = media_relative_path(kind, &id, &extension);
         let destination = self.paths.absolute_media_path(&relative_path)?;
         fs::copy(source, &destination).map_err(|error| {
+            let _ = fs::remove_file(&destination);
             format!(
                 "Could not import '{}' to '{}': {error}",
                 source.display(),
@@ -61,6 +62,10 @@ impl MediaLibrary {
             height: None,
             duration_seconds: None,
             mime_type: None,
+            label: source
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .map(str::to_string),
         });
         if result.is_err() {
             let _ = fs::remove_file(destination);
@@ -74,6 +79,36 @@ impl MediaLibrary {
         generation_job_id: &str,
         model_id: &str,
     ) -> Result<MediaAsset, String> {
+        self.receive_artifact(artifact, generation_job_id, model_id, None)
+    }
+
+    pub fn receive_studio_artifact(
+        &self,
+        artifact: &OutputArtifact,
+        job_id: &str,
+        draft: &crate::studio::SceneDraft,
+    ) -> Result<MediaAsset, String> {
+        // A crash between artifact ingestion and job completion can leave a
+        // valid registered output. Reuse it on restart, even after the
+        // provider's signed URL has expired.
+        if let Some(asset) = self.store.studio_job_asset(job_id)? {
+            return Ok(asset);
+        }
+        let result =
+            self.receive_artifact(artifact, job_id, draft.format.model(), Some(&draft.title));
+        match result {
+            Err(error) => self.store.studio_job_asset(job_id)?.ok_or(error),
+            Ok(asset) => Ok(asset),
+        }
+    }
+
+    fn receive_artifact(
+        &self,
+        artifact: &OutputArtifact,
+        generation_job_id: &str,
+        model_id: &str,
+        studio_title: Option<&str>,
+    ) -> Result<MediaAsset, String> {
         let kind = MediaKind::from_str(&artifact.kind)?;
         validate_media_type(kind, artifact.mime_type.as_deref())?;
         let extension = safe_extension(artifact.filename.as_deref(), artifact.mime_type.as_deref());
@@ -83,7 +118,9 @@ impl MediaLibrary {
         let temporary = destination.with_extension(format!("{extension}.part"));
 
         let write_result = match &artifact.content {
-            ArtifactContent::DownloadUrl { url } => download_to_file(url, &temporary),
+            ArtifactContent::DownloadUrl { url } => {
+                download_to_file(url, &temporary, studio_title.is_none())
+            }
             ArtifactContent::InlineBase64 { data } => {
                 let maximum_encoded_len = MAX_INLINE_BYTES.saturating_mul(4) / 3 + 4;
                 if data.len() > maximum_encoded_len {
@@ -138,6 +175,35 @@ impl MediaLibrary {
             height: None,
             duration_seconds: None,
             mime_type: artifact.mime_type.clone(),
+            label: studio_title.map(str::to_string),
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(destination);
+        }
+        result
+    }
+
+    /// The cut process writes to a staging directory. Only a valid MP4 is
+    /// promoted to the library, and failed metadata writes remove the copy.
+    pub fn register_cut_export(&self, source: &Path, label: String) -> Result<MediaAsset, String> {
+        validate_file_header(source, MediaKind::Video, Some("video/mp4"))?;
+        let id = Uuid::new_v4().to_string();
+        let relative_path = media_relative_path(MediaKind::Video, &id, "mp4");
+        let destination = self.paths.absolute_media_path(&relative_path)?;
+        fs::rename(source, &destination)
+            .map_err(|error| format!("Could not save cut export: {error}"))?;
+        let result = self.store.insert_media_asset(&NewMediaAsset {
+            id,
+            kind: MediaKind::Video,
+            relative_path,
+            source: MediaSource::Generated,
+            generation_job_id: None,
+            model_id: None,
+            width: None,
+            height: None,
+            duration_seconds: None,
+            mime_type: Some("video/mp4".into()),
+            label: Some(label),
         });
         if result.is_err() {
             let _ = fs::remove_file(destination);
@@ -146,19 +212,26 @@ impl MediaLibrary {
     }
 }
 
-fn download_to_file(url: &str, destination: &Path) -> Result<(), String> {
+fn download_to_file(url: &str, destination: &Path, allow_redirects: bool) -> Result<(), String> {
     if !url.starts_with("https://") {
         return Err(String::from("Remote artifact URL must use HTTPS."));
     }
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(if allow_redirects { 5 } else { 0 })
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_global(Some(Duration::from_secs(300)))
         .build()
         .into();
-    let mut response = agent
-        .get(url)
-        .call()
-        .map_err(|error| format!("Could not download remote artifact: {error}"))?;
+    let mut response = agent.get(url).call().map_err(|error| match error {
+        ureq::Error::StatusCode(status) => format!("Media download failed (HTTP {status})."),
+        _ => String::from("Could not establish the media download connection."),
+    })?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Media download failed (HTTP {}).",
+            response.status().as_u16()
+        ));
+    }
     let mut file = fs::File::create(destination)
         .map_err(|error| format!("Could not create '{}': {error}", destination.display()))?;
     // Read at most one byte past the limit so a malicious or misconfigured
