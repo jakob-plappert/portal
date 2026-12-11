@@ -35,10 +35,80 @@ impl Default for PromptCompilerSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PortalSettings {
     pub runpod: RunPodSettings,
     pub prompt_compiler: PromptCompilerSettings,
+    #[serde(default = "default_studio_model")]
+    pub studio_model: String,
+}
+
+fn default_studio_model() -> String {
+    "gpt-5.4-mini".into()
+}
+
+impl Default for PortalSettings {
+    fn default() -> Self {
+        Self {
+            runpod: RunPodSettings::default(),
+            prompt_compiler: PromptCompilerSettings::default(),
+            studio_model: default_studio_model(),
+        }
+    }
+}
+
+/// Each provider gets a separate keyring entry. The environment fallback is
+/// handy for launching Portal from a terminal or a desktop launcher.
+#[derive(Clone, Copy)]
+pub enum StudioCredential {
+    BlackForestLabs,
+    OpenAi,
+}
+
+impl StudioCredential {
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::BlackForestLabs => ("bfl-api-key", "BFL_API_KEY"),
+            Self::OpenAi => ("openai-api-key", "OPENAI_API_KEY"),
+        }
+    }
+
+    pub fn load(self) -> Option<String> {
+        let (entry_name, env_name) = self.names();
+        keyring::Entry::new(KEYRING_SERVICE, entry_name)
+            .ok()
+            .and_then(|entry| entry.get_password().ok())
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                std::env::var(env_name)
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            })
+    }
+
+    pub fn save(self, value: &str) -> Result<(), String> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Ok(());
+        }
+        if !value.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(format!("{} contains invalid characters.", self.names().1));
+        }
+        let entry = keyring::Entry::new(KEYRING_SERVICE, self.names().0)
+            .map_err(|error| format!("Could not access the operating system keyring: {error}"))?;
+        entry
+            .set_password(value)
+            .map_err(|error| format!("Could not save {} to the keyring: {error}", self.names().1))
+    }
+
+    pub fn required(self) -> Result<String, String> {
+        self.load().ok_or_else(|| {
+            format!(
+                "Set {} in Settings → Studio APIs or in the environment.",
+                self.names().1
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +219,7 @@ mod tests {
                 video_endpoint_id: String::from("video-endpoint"),
             },
             prompt_compiler: PromptCompilerSettings::default(),
+            ..PortalSettings::default()
         };
         store.save(&settings).expect("settings should save");
         let content = fs::read_to_string(store.path()).expect("settings should be readable");

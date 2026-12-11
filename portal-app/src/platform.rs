@@ -15,6 +15,49 @@ pub fn open_folder(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("Could not open '{}': {error}", path.display()))
 }
 
+/// Use the system's file association for video playback and opening an asset
+/// in an external editor. The path has already been resolved by MediaLibrary.
+pub fn open_media(path: &Path) -> Result<(), String> {
+    // Legacy imports can carry arbitrary extensions. Opening through the
+    // desktop's file association is reserved for recognized media formats.
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    if !matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "avif"
+            | "tiff"
+            | "bmp"
+            | "mp4"
+            | "mov"
+            | "mkv"
+            | "webm"
+            | "m4v"
+            | "mp3"
+            | "wav"
+            | "flac"
+            | "m4a"
+            | "ogg"
+            | "opus"
+            | "aac"
+    ) {
+        return Err("The file extension is not supported for media playback.".into());
+    }
+    if !path.is_file() {
+        return Err("The local media file is missing.".into());
+    }
+    folder_command(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open media: {error}"))
+}
+
 #[cfg(target_os = "linux")]
 fn folder_command(path: &Path) -> Command {
     let mut command = Command::new("xdg-open");

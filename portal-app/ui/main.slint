@@ -1,4 +1,6 @@
-import { Button, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Button, ComboBox, LineEdit, Palette, ScrollView } from "std-widgets.slint";
+import { NexusStudio, StudioApiSettings, StudioRenderReview, StudioState, StudioItem, StudioAssetItem, StudioTakeItem } from "studio.slint";
+export { StudioState, StudioItem, StudioAssetItem, StudioTakeItem }
 
 export struct ProjectListItem { name: string, folder-name: string }
 export struct ShotListItem { number: int, title: string, brief: string, label: string }
@@ -8,6 +10,7 @@ export struct CharacterListItem { id: string, name: string, description: string,
 export struct MediaListItem { id: string, kind: string, path: string, details: string, preview: image, job-status: string, prompt-summary: string }
 export struct JobListItem { id: string, status: string, model: string, details: string }
 export struct DiagnosticListItem { status: string, name: string, summary: string, detail: string }
+export struct PortalAppListItem { navigation-index: int, display-name: string }
 
 component Heading inherits Text { color: #f5f6f8; font-size: 28px; font-weight: 700; }
 component Label inherits Text { color: #9da5b1; font-size: 12px; }
@@ -41,7 +44,9 @@ export component MainWindow inherits Window {
     callback open-data-folder();
 
     in-out property <int> active-app: 1;
-    in-out property <int> nexus-tab: 0;
+    in-out property <[PortalAppListItem]> portal-apps: [];
+    in-out property <string> portal-version: "";
+    in-out property <int> nexus-tab: 3;
     in-out property <string> nexus-display-name: "";
     in-out property <string> nexus-subtitle: "";
     in-out property <bool> new-project-dialog-open: false;
@@ -129,6 +134,7 @@ export component MainWindow inherits Window {
         root.generation-resolution = ""; root.generation-seed = ""; root.generation-error = "";
     }
 
+    init => { Palette.color-scheme = ColorScheme.dark; }
     title: "Portal";
     preferred-width: 1440px; preferred-height: 900px;
     min-width: 1050px; min-height: 680px;
@@ -143,12 +149,15 @@ export component MainWindow inherits Window {
                 Text { text: "PORTAL"; color: #f5f6f8; font-size: 24px; font-weight: 700; }
                 Label { text: "Desktop workspace"; }
                 Rectangle { height: 14px; }
-                Button { text: "Home"; clicked => { root.active-app = 0; } }
-                Button { text: root.nexus-display-name; clicked => { root.active-app = 1; } }
-                Button { text: "Compute"; clicked => { root.active-app = 2; } }
-                Button { text: "Settings"; clicked => { root.active-app = 3; } }
+                for app in root.portal-apps: Button {
+                    text: app.display-name;
+                    clicked => {
+                        root.active-app = app.navigation-index;
+                        if root.active-app == 1 && root.nexus-tab == 3 { StudioState.enter(); }
+                    }
+                }
                 Rectangle { vertical-stretch: 1; }
-                Text { text: "Portal 0.7.0"; color: #737b87; font-size: 11px; }
+                Text { text: "Portal " + root.portal-version; color: #737b87; font-size: 11px; }
             }
         }
 
@@ -200,6 +209,10 @@ export component MainWindow inherits Window {
                                 padding: 24px; spacing: 10px;
                                 Text { text: root.current-shot-number == 0 ? "No shot selected" : root.current-shot-title; color: #f5f6f8; font-size: 23px; font-weight: 700; }
                                 Text { text: root.current-shot-brief; color: #b8bec7; wrap: word-wrap; }
+                                Button {
+                                    text: "Open in Nexus Studio";
+                                    clicked => { root.active-app = 1; root.nexus-tab = 3; StudioState.scope-level = 0; StudioState.enter(); }
+                                }
                                 if root.current-shot-number != 0: Button { text: "Prepare GenerationSpec"; clicked => { root.prepare-generation(root.current-shot-number); } }
                                 if root.generation-ready: Text { text: root.generation-prompt + "\n" + root.generation-resolution + " · Seed " + root.generation-seed; color: #aab1bc; wrap: word-wrap; }
                                 if root.generation-error != "": Text { text: root.generation-error; color: #ff8282; wrap: word-wrap; }
@@ -211,7 +224,12 @@ export component MainWindow inherits Window {
             }
         }
 
-        if root.active-app == 1: Rectangle {
+        if root.active-app == 1 && root.nexus-tab == 3: NexusStudio {
+            open-legacy(tab) => { root.nexus-tab = tab; }
+            open-home => { root.active-app = 0; }
+            open-settings => { root.active-app = 3; }
+        }
+        if root.active-app == 1 && root.nexus-tab != 3: Rectangle {
             horizontal-stretch: 1; background: #101216;
             HorizontalLayout {
                 spacing: 0px;
@@ -222,6 +240,7 @@ export component MainWindow inherits Window {
                         Text { text: root.nexus-display-name; color: #f5f6f8; font-size: 27px; font-weight: 700; }
                         Label { text: root.nexus-subtitle; }
                         Rectangle { height: 8px; }
+                        Button { text: "Studio"; clicked => { root.nexus-tab = 3; StudioState.enter(); } }
                         Button { text: "Conversations"; clicked => { root.nexus-tab = 0; } }
                         Button { text: "Characters"; clicked => { root.nexus-tab = 1; } }
                         Button { text: "Media"; clicked => { root.nexus-tab = 2; } }
@@ -464,6 +483,7 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     padding: 28px; spacing: 9px;
                     Heading { text: "Settings"; }
+                    StudioApiSettings {}
                     Text { text: "Nexus Compute Setup"; color: #e0e3e7; font-size: 19px; font-weight: 700; }
                     Text { text: "Setup state: " + root.setup-state-label; color: #d6dbe2; font-weight: 700; }
                     Label { text: "RunPod API: " + root.runpod-status; }
@@ -512,6 +532,7 @@ export component MainWindow inherits Window {
         }
     }
 
+    if StudioState.review: StudioRenderReview { width: parent.width; height: parent.height; }
     if root.new-project-dialog-open: Rectangle {
         x: 0px; y: 0px; width: parent.width; height: parent.height; background: #aa000000;
         TouchArea { width: parent.width; height: parent.height; }

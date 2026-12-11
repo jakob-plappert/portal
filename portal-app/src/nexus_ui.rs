@@ -1101,7 +1101,7 @@ fn refresh_characters(
     Ok(())
 }
 
-fn refresh_media(
+pub(crate) fn refresh_media(
     window: &MainWindow,
     store: &crate::storage::NexusStore,
     paths: &crate::paths::PortalPaths,
@@ -1130,7 +1130,8 @@ fn refresh_media(
             kind: asset.kind.to_string().into(),
             path: absolute_path.display().to_string().into(),
             details: asset
-                .model_id
+                .label
+                .or(asset.model_id)
                 .unwrap_or_else(|| format!("{:?}", asset.source))
                 .into(),
             preview,
@@ -1151,7 +1152,10 @@ fn summarize_prompt(prompt: &str) -> String {
     format!("{}…", trimmed.chars().take(MAX_CHARS).collect::<String>())
 }
 
-fn refresh_jobs(window: &MainWindow, store: &crate::storage::NexusStore) -> Result<(), String> {
+pub(crate) fn refresh_jobs(
+    window: &MainWindow,
+    store: &crate::storage::NexusStore,
+) -> Result<(), String> {
     let items = store
         .list_jobs()?
         .into_iter()
